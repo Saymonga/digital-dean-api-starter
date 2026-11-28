@@ -1,11 +1,14 @@
 
-"""Transactional Practice 6 business logic."""
+"""Transactional Practice 6 business logic with Practice 7 grade auditing."""
 import sqlite3
 from pathlib import Path
 
 from app.db.connection import open_database, write_transaction
 from app.security.passwords import make_password_record, verify_password
 from app.schemas.user_account import UserCreate, UserPublic
+from app.practice07.context import audit_for_actor
+from app.practice07.database import open_audited_database
+from app.practice07.hooks import emit_domain
 
 from .models import (
     Principal, Role, Me, CourseInput, CoursePublic,
@@ -69,7 +72,7 @@ class DeanService:
 
     @staticmethod
     def _target_role(con, user_id, expected):
-        row = con.execute(
+        rows = con.execute(
             """
             SELECT u.id, u.status_id, r.name
             FROM "user" u
@@ -80,13 +83,13 @@ class DeanService:
             (user_id,),
         ).fetchall()
 
-        if not row:
+        if not rows:
             raise NotFound()
-        if len(row) != 1 or row[0]["name"] != expected:
+        if len(rows) != 1 or rows[0]["name"] != expected:
             raise Conflict()
-        if row[0]["status_id"] != 1:
+        if rows[0]["status_id"] != 1:
             raise Conflict()
-        return row[0]
+        return rows[0]
 
     @staticmethod
     def _course(con, course_id):
@@ -421,9 +424,7 @@ class DeanService:
                     (course_id, user_id),
                 )
 
-    def list_grades(
-        self, actor_id: int, course_id: int, limit: int, offset: int
-    ):
+    def list_grades(self, actor_id: int, course_id: int, limit: int, offset: int):
         with open_database(self.database_path) as con:
             actor = self._principal_in(con, actor_id)
             self._course(con, course_id)
@@ -451,7 +452,8 @@ class DeanService:
 
     def create_grade(self, actor_id: int, course_id: int, data: GradeCreate):
         try:
-            with open_database(self.database_path) as con:
+            context = audit_for_actor(actor_id)
+            with open_audited_database(self.database_path, context) as con:
                 with write_transaction(con):
                     self._require(con, actor_id, Role.TEACHER)
                     self._course(con, course_id)
@@ -461,9 +463,7 @@ class DeanService:
 
                     self._target_role(con, data.student_id, "student")
 
-                    if not self._student_enrolled(
-                        con, course_id, data.student_id
-                    ):
+                    if not self._student_enrolled(con, course_id, data.student_id):
                         raise Conflict()
 
                     con.execute(
@@ -471,15 +471,23 @@ class DeanService:
                         INSERT INTO grade(student_id, teacher_id, course_id, grade)
                         VALUES (?, ?, ?, ?)
                         """,
-                        (
-                            data.student_id, actor_id,
-                            course_id, data.grade,
-                        ),
+                        (data.student_id, actor_id, course_id, data.grade),
                     )
-                    return GradePublic(
-                        student_id=data.student_id, teacher_id=actor_id,
-                        course_id=course_id, grade=data.grade,
-                    )
+
+            result = GradePublic(
+                student_id=data.student_id,
+                teacher_id=actor_id,
+                course_id=course_id,
+                grade=data.grade,
+            )
+            emit_domain(
+                "grade.created", "success",
+                course_id=course_id,
+                student_id=data.student_id,
+                committed=True,
+            )
+            return result
+
         except sqlite3.IntegrityError as exc:
             if "unique" in str(exc).lower() or "primary key" in str(exc).lower():
                 raise Conflict() from exc
@@ -489,28 +497,55 @@ class DeanService:
         self, actor_id: int, course_id: int, student_id: int,
         data: GradeChange,
     ):
-        with open_database(self.database_path) as con:
+        context = audit_for_actor(actor_id)
+
+        with open_audited_database(self.database_path, context) as con:
             with write_transaction(con):
                 self._require(con, actor_id, Role.TEACHER)
                 self._course(con, course_id)
+
                 if not self._teacher_assigned(con, course_id, actor_id):
                     raise NotFound()
+
                 if not self._student_enrolled(con, course_id, student_id):
                     raise NotFound()
 
-                cursor = con.execute(
+                row = con.execute(
                     """
-                    UPDATE grade SET grade = ?
+                    SELECT grade FROM grade
                     WHERE course_id = ? AND student_id = ? AND teacher_id = ?
                     """,
-                    (data.grade, course_id, student_id, actor_id),
-                )
-                if cursor.rowcount == 0:
+                    (course_id, student_id, actor_id),
+                ).fetchone()
+
+                if row is None:
                     raise NotFound()
-                return GradePublic(
-                    student_id=student_id, teacher_id=actor_id,
-                    course_id=course_id, grade=data.grade,
-                )
+
+                unchanged = row["grade"] == data.grade
+
+                if not unchanged:
+                    con.execute(
+                        """
+                        UPDATE grade SET grade = ?
+                        WHERE course_id = ? AND student_id = ? AND teacher_id = ?
+                        """,
+                        (data.grade, course_id, student_id, actor_id),
+                    )
+
+        emit_domain(
+            "grade.unchanged" if unchanged else "grade.updated",
+            "success",
+            course_id=course_id,
+            student_id=student_id,
+            committed=not unchanged,
+        )
+
+        return GradePublic(
+            student_id=student_id,
+            teacher_id=actor_id,
+            course_id=course_id,
+            grade=data.grade,
+        )
 
     def own_grades(self, actor_id: int, limit: int, offset: int):
         with open_database(self.database_path) as con:

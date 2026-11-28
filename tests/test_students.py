@@ -1,151 +1,51 @@
 
-import pytest
 from fastapi.testclient import TestClient
-from uuid import uuid4
 
 from app.main import app
-from app.repositories.student_repository import student_repository
 
 
 client = TestClient(app)
 
 
-@pytest.fixture(autouse=True)
-def clean_repository():
-    student_repository.clear()
-    yield
-    student_repository.clear()
+def test_legacy_student_routes_are_not_registered():
+    paths = app.openapi()["paths"]
+
+    legacy_routes = {
+        "/api/v1/students": {"get", "post"},
+        "/api/v1/students/{student_id}": {"get", "patch"},
+    }
+
+    for path, methods in legacy_routes.items():
+        registered_methods = set(paths.get(path, {}))
+        assert registered_methods.isdisjoint(methods)
 
 
-def create_student(email="student@example.com", enrollment_year=2024):
-    return client.post(
+def test_legacy_student_collection_returns_not_found():
+    assert client.get("/api/v1/students").status_code == 404
+    assert client.post(
         "/api/v1/students",
         json={
-            "full_name": "Тестовый Студент",
-            "email": email,
-            "group_code": "B2F501ДОН24",
-            "enrollment_year": enrollment_year,
-        },
-    )
-
-
-# 1. Успішне створення запису
-def test_create_student():
-    response = create_student()
-
-    assert response.status_code == 201
-    assert response.json()["full_name"] == "Тестовый Студент"
-    assert response.json()["email"] == "student@example.com"
-    assert "id" in response.json()
-
-
-# 2. Відхилення некоректних даних
-def test_create_student_invalid_data():
-    response = client.post(
-        "/api/v1/students",
-        json={
-            "full_name": "A",
-            "email": "invalid-email",
-            "group_code": "B2F501ДОН24",
-            "enrollment_year": 2024,
-        },
-    )
-
-    assert response.status_code == 422
-
-
-# 3. Отримання списку студентів
-def test_list_students():
-    create_student("first@example.com")
-    create_student("second@example.com")
-
-    response = client.get("/api/v1/students")
-
-    assert response.status_code == 200
-    assert len(response.json()) == 2
-
-
-# 4. Отримання наявного запису
-def test_get_student():
-    created = create_student()
-    student_id = created.json()["id"]
-
-    response = client.get(f"/api/v1/students/{student_id}")
-
-    assert response.status_code == 200
-    assert response.json()["id"] == student_id
-
-
-# 5. Відповідь 404 для відсутнього запису
-def test_get_missing_student():
-    student_id = uuid4()
-
-    response = client.get(f"/api/v1/students/{student_id}")
-
-    assert response.status_code == 404
-
-
-# 6. Часткове оновлення
-def test_update_student():
-    created = create_student()
-    student_id = created.json()["id"]
-
-    response = client.patch(
-        f"/api/v1/students/{student_id}",
-        json={"full_name": "Оновлений Студент"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["full_name"] == "Оновлений Студент"
-    assert response.json()["email"] == "student@example.com"
-
-
-# 7. Відхилення невідомого поля
-def test_reject_unknown_field():
-    response = client.post(
-        "/api/v1/students",
-        json={
-            "full_name": "Тестовый Студент",
+            "full_name": "Test Student",
             "email": "student@example.com",
-            "group_code": "B2F501ДОН24",
-            "enrollment_year": 2024,
-            "unknown_field": "unexpected",
+            "group_code": "KN-01",
+            "enrollment_year": 2025,
         },
-    )
-
-    assert response.status_code == 422
+    ).status_code == 404
 
 
-# 8. Фільтрація за полем індивідуального варіанта
-def test_filter_by_enrollment_year():
-    create_student("first@example.com", 2024)
-    create_student("second@example.com", 2025)
+def test_legacy_student_item_routes_return_not_found():
+    student_id = "00000000-0000-0000-0000-000000000001"
+    url = f"/api/v1/students/{student_id}"
 
-    response = client.get(
-        "/api/v1/students",
-        params={"enrollment_year": 2024},
-    )
-
-    assert response.status_code == 200
-    assert len(response.json()) == 1
-    assert response.json()[0]["enrollment_year"] == 2024
+    assert client.get(url).status_code == 404
+    assert client.patch(
+        url,
+        json={"full_name": "Updated Student"},
+    ).status_code == 404
 
 
-# 9. Перевірка мінімального значення року вступу
-def test_enrollment_year_below_minimum():
-    response = create_student(
-        "old@example.com",
-        enrollment_year=1999,
-    )
+def test_practice06_student_routes_are_registered():
+    paths = app.openapi()["paths"]
 
-    assert response.status_code == 422
-
-
-# 10. Перевірка максимального значення року вступу
-def test_enrollment_year_above_maximum():
-    response = create_student(
-        "future@example.com",
-        enrollment_year=2101,
-    )
-
-    assert response.status_code == 422
+    assert "/api/v1/courses/{course_id}/students/{user_id}" in paths
+    assert "/api/v1/me/grades" in paths

@@ -1,7 +1,7 @@
-
 from fastapi import FastAPI
 
 from app.practice06.integration import install_practice06
+from app.practice07.integration import install_practice07
 
 
 app = FastAPI(
@@ -17,3 +17,4 @@ def health() -> dict[str, str]:
 
 
 install_practice06(app)
+install_practice07(app)

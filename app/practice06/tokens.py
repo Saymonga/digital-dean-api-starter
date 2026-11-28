@@ -1,7 +1,21 @@
-"""Student JWT codec. See the working isolated example, not an auth server."""
-from .config import SecuritySettings
+
+"""Strict local JWT access-token codec."""
+import re
+import secrets
+import time
+
+import jwt
+
+from .config import (
+    AUDIENCE,
+    ISSUER,
+    LIFETIME_SECONDS,
+    MAX_TOKEN_CHARS,
+    SecuritySettings,
+)
 
 REQUIRED = ("sub", "iss", "aud", "iat", "nbf", "exp", "jti", "token_use")
+MAX_SQLITE_ID = 9_223_372_036_854_775_807
 
 
 class BadToken(ValueError):
@@ -9,21 +23,130 @@ class BadToken(ValueError):
 
 
 def issue_access_token(user_id: int, settings: SecuritySettings) -> str:
-    """HS256; typ JWT; sub canonical positive decimal string; UTC integer dates.
+    """Create a short-lived access token using the fixed local profile."""
+    if type(user_id) is not int or not 1 <= user_id <= MAX_SQLITE_ID:
+        raise ValueError("user id must be a positive SQLite integer")
 
-    iat=nbf=now, exp=now+900, random 32-lowercase-hex jti, token_use=access.
-    Only REQUIRED payload fields, fixed issuer/audience, no password or role.
-    """
-    raise NotImplementedError("TODO: issue bounded-profile access token")
+    if not isinstance(settings, SecuritySettings):
+        raise ValueError("invalid security settings")
+
+    now = int(time.time())
+
+    payload = {
+        "sub": str(user_id),
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "iat": now,
+        "nbf": now,
+        "exp": now + LIFETIME_SECONDS,
+        "jti": secrets.token_hex(16),
+        "token_use": "access",
+    }
+
+    token = jwt.encode(
+        payload,
+        settings.key,
+        algorithm="HS256",
+        headers={"typ": "JWT"},
+    )
+
+    if len(token) > MAX_TOKEN_CHARS:
+        raise ValueError("generated token exceeds maximum length")
+
+    return token
 
 
 def read_access_token(token: str, settings: SecuritySettings) -> int:
-    """Return verified user id or raise BadToken.
+    """Verify the signature and every semantic property of the local profile."""
+    try:
+        if not isinstance(settings, SecuritySettings):
+            raise BadToken("invalid token")
 
-    Max4096 chars; only HS256, typ JWT and no other header keys. Verify MAC,
-    required claims and fixed issuer/audience. Strict integer NumericDates,
-    iat=nbf, exp-iat=900, no leeway. Canonical sub in SQLite positive-id range,
-    jti exactly32 lowercase hex and token_use=access. Reject extra claims.
-    Never select key/algorithm from untrusted header or disable verification.
-    """
-    raise NotImplementedError("TODO: cryptographic and semantic validation")
+        if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_CHARS:
+            raise BadToken("invalid token")
+
+        # Inspect the untrusted header only to reject non-profile headers.
+        header = jwt.get_unverified_header(token)
+
+        if (
+            type(header) is not dict
+            or set(header) != {"alg", "typ"}
+            or header.get("alg") != "HS256"
+            or header.get("typ") != "JWT"
+        ):
+            raise BadToken("invalid token")
+
+        # Verify the MAC, fixed algorithm, issuer and audience.
+        # NumericDate types and exact time relationships are checked below.
+        claims = jwt.decode(
+            token,
+            settings.key,
+            algorithms=["HS256"],
+            issuer=ISSUER,
+            audience=AUDIENCE,
+            options={
+                "require": list(REQUIRED),
+                "verify_exp": False,
+                "verify_iat": False,
+                "verify_nbf": False,
+            },
+        )
+
+        if type(claims) is not dict or set(claims) != set(REQUIRED):
+            raise BadToken("invalid token")
+
+        if claims["iss"] != ISSUER or type(claims["iss"]) is not str:
+            raise BadToken("invalid token")
+
+        if claims["aud"] != AUDIENCE or type(claims["aud"]) is not str:
+            raise BadToken("invalid token")
+
+        if claims["token_use"] != "access" or type(claims["token_use"]) is not str:
+            raise BadToken("invalid token")
+
+        # bool is a subclass of int, so use exact type checks.
+        for name in ("iat", "nbf", "exp"):
+            if type(claims[name]) is not int or claims[name] < 0:
+                raise BadToken("invalid token")
+
+        issued = claims["iat"]
+        not_before = claims["nbf"]
+        expires = claims["exp"]
+        now = int(time.time())
+
+        if not_before != issued:
+            raise BadToken("invalid token")
+
+        if expires - issued != LIFETIME_SECONDS:
+            raise BadToken("invalid token")
+
+        if issued > now or not_before > now or expires <= now:
+            raise BadToken("invalid token")
+
+        subject = claims["sub"]
+
+        if (
+            type(subject) is not str
+            or not re.fullmatch(r"[1-9][0-9]*", subject)
+        ):
+            raise BadToken("invalid token")
+
+        user_id = int(subject)
+
+        if user_id > MAX_SQLITE_ID:
+            raise BadToken("invalid token")
+
+        token_id = claims["jti"]
+
+        if (
+            type(token_id) is not str
+            or not re.fullmatch(r"[0-9a-f]{32}", token_id)
+        ):
+            raise BadToken("invalid token")
+
+        return user_id
+
+    except BadToken:
+        raise
+    except (jwt.PyJWTError, ValueError, TypeError, KeyError, OverflowError):
+        raise BadToken("invalid token") from None

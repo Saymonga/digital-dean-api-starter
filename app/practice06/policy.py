@@ -1,5 +1,7 @@
-"""The agreed FUNCTION-level matrix. Object checks belong in the service too."""
+
+"""The agreed function-level role matrix. Unknown permissions are denied."""
 from enum import StrEnum
+
 from .models import Role
 
 
@@ -18,13 +20,29 @@ class Action(StrEnum):
 
 
 ROLE_ACTIONS = {
-    Role.ADMIN: frozenset({Action.USER_READ, Action.USER_CREATE, Action.USER_STATUS}),
-    Role.MANAGER: frozenset({Action.COURSE_READ, Action.COURSE_WRITE,
-        Action.TEACHER_ASSIGN, Action.STUDENT_ENROLL, Action.STUDENT_WITHDRAW,
-        Action.GRADE_READ}),
-    Role.TEACHER: frozenset({Action.COURSE_READ, Action.STUDENT_ENROLL,
-        Action.GRADE_READ, Action.GRADE_WRITE}),
-    Role.STUDENT: frozenset({Action.COURSE_READ, Action.OWN_GRADES}),
+    Role.ADMIN: frozenset({
+        Action.USER_READ,
+        Action.USER_CREATE,
+        Action.USER_STATUS,
+    }),
+    Role.MANAGER: frozenset({
+        Action.COURSE_READ,
+        Action.COURSE_WRITE,
+        Action.TEACHER_ASSIGN,
+        Action.STUDENT_ENROLL,
+        Action.STUDENT_WITHDRAW,
+        Action.GRADE_READ,
+    }),
+    Role.TEACHER: frozenset({
+        Action.COURSE_READ,
+        Action.STUDENT_ENROLL,
+        Action.GRADE_READ,
+        Action.GRADE_WRITE,
+    }),
+    Role.STUDENT: frozenset({
+        Action.COURSE_READ,
+        Action.OWN_GRADES,
+    }),
 }
 
 
@@ -45,5 +63,8 @@ class Conflict(Exception):
 
 
 def role_allows(role: Role, action: Action) -> bool:
-    """Exact allowlist; admin is NOT a superuser; unknown -> False."""
-    raise NotImplementedError("TODO: deny-by-default role predicate")
+    """Exact allowlist; admin is not a superuser; unknown values are denied."""
+    if type(role) is not Role or type(action) is not Action:
+        return False
+
+    return action in ROLE_ACTIONS.get(role, frozenset())
